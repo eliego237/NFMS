@@ -14,11 +14,15 @@ class PaymentService
      *
      * Types autorisés :
      * - registration : frais d'inscription
-     * - training     : paiement de formation
+     * - training     : paiement global des formations
      */
     public static function store(array $data): array
     {
         return DB::transaction(function () use ($data) {
+
+            if (empty($data['enrollment_id'])) {
+                abort(422, 'Veuillez sélectionner une inscription.');
+            }
 
             $enrollment = Enrollment::query()
                 ->lockForUpdate()
@@ -28,8 +32,7 @@ class PaymentService
                 ])
                 ->findOrFail($data['enrollment_id']);
 
-            $paymentType = $data['payment_type']
-                ?? Payment::TYPE_TRAINING;
+            $paymentType = $data['payment_type'] ?? null;
 
             if (! in_array($paymentType, [
                 Payment::TYPE_REGISTRATION,
@@ -37,13 +40,13 @@ class PaymentService
             ], true)) {
                 abort(
                     422,
-                    'Le type de paiement est invalide.'
+                    'Veuillez sélectionner un type de paiement valide.'
                 );
             }
 
             $amount = (float) ($data['amount'] ?? 0);
 
-            if ($amount <= 0) {
+            if (! is_finite($amount) || $amount <= 0) {
                 abort(
                     422,
                     'Le montant du paiement doit être supérieur à zéro.'
@@ -51,7 +54,7 @@ class PaymentService
             }
 
             /*
-             * Paiement des frais d'inscription.
+             * Vérification des frais d'inscription.
              */
             if ($paymentType === Payment::TYPE_REGISTRATION) {
                 self::validateRegistrationPayment(
@@ -61,7 +64,7 @@ class PaymentService
             }
 
             /*
-             * Paiement des formations.
+             * Vérification du paiement global des formations.
              */
             if ($paymentType === Payment::TYPE_TRAINING) {
                 self::validateTrainingPayment(
@@ -91,16 +94,12 @@ class PaymentService
             ]);
 
             /*
-             * amount_paid représente l'ensemble
-             * des sommes réellement encaissées :
+             * Recalcul des soldes à partir des paiements
+             * réellement enregistrés.
              *
-             * inscription + formation.
+             * Les frais d'inscription et les formations
+             * restent financièrement séparés.
              */
-            $enrollment->increment(
-                'amount_paid',
-                $amount
-            );
-
             $enrollment->refresh();
 
             $enrollment->refreshBalance();
@@ -108,11 +107,9 @@ class PaymentService
             $enrollment->refresh();
 
             /*
-             * Enregistrement dans la caisse.
+             * Enregistrement unique dans la caisse.
              */
-            CashTransactionService::recordPayment(
-                $payment
-            );
+            CashTransactionService::recordPayment($payment);
 
             /*
              * Noms des formations.
@@ -133,9 +130,7 @@ class PaymentService
                     'recu' => $payment->receipt_number,
                     'type_paiement' => $payment->payment_type,
                     'montant' => $payment->amount,
-                    'etudiant' => $enrollment
-                        ->student
-                        ->full_name,
+                    'etudiant' => $enrollment->student->full_name,
                     'formations' => $formationNames,
                     'utilisateur' => Auth::user()?->name,
                 ]
@@ -169,8 +164,8 @@ class PaymentService
     /**
      * Vérifier un paiement des frais d'inscription.
      *
-     * Les frais d'inscription sont totalement indépendants
-     * des frais de formation.
+     * Les frais d'inscription doivent être réglés
+     * intégralement en un seul paiement.
      */
     private static function validateRegistrationPayment(
         Enrollment $enrollment,
@@ -223,10 +218,9 @@ class PaymentService
     }
 
     /**
-     * Vérifier un paiement de formation.
+     * Vérifier un paiement global des formations.
      *
-     * Aucun paiement d'inscription n'est pris en compte
-     * dans ce calcul.
+     * Les versements peuvent être partiels et successifs.
      */
     private static function validateTrainingPayment(
         Enrollment $enrollment,
@@ -281,7 +275,7 @@ class PaymentService
     }
 
     /**
-     * Reste des frais d'inscription.
+     * Solde restant des frais d'inscription.
      */
     private static function calculateRegistrationBalance(
         Enrollment $enrollment
@@ -295,9 +289,6 @@ class PaymentService
 
     /**
      * Total brut des formations.
-     *
-     * IMPORTANT :
-     * Les frais d'inscription ne sont jamais inclus ici.
      */
     private static function calculateTrainingTotal(
         Enrollment $enrollment
@@ -315,8 +306,6 @@ class PaymentService
 
     /**
      * Montant déjà payé pour les formations.
-     *
-     * Les paiements d'inscription sont exclus.
      */
     private static function calculateTrainingPaid(
         Enrollment $enrollment
@@ -331,9 +320,6 @@ class PaymentService
 
     /**
      * Remise appliquée uniquement aux formations.
-     *
-     * Les frais d'inscription ne bénéficient pas
-     * de cette remise.
      */
     private static function calculateTrainingDiscount(
         Enrollment $enrollment
@@ -362,9 +348,6 @@ class PaymentService
 
     /**
      * Solde restant des formations.
-     *
-     * Les frais d'inscription ne sont JAMAIS
-     * déduits ou ajoutés à ce calcul.
      */
     private static function calculateTrainingBalance(
         Enrollment $enrollment
@@ -378,8 +361,6 @@ class PaymentService
 
     /**
      * Solde global restant.
-     *
-     * Inscription + formations.
      */
     public static function calculateGlobalBalance(
         Enrollment $enrollment
@@ -394,19 +375,12 @@ class PaymentService
     /**
      * Générer un numéro de reçu.
      *
-     * Format :
-     * REC + année + numéro séquentiel sur 6 chiffres.
-     *
-     * Exemple :
-     * REC2026000001
+     * Format : REC + année + numéro séquentiel.
      */
     private static function generateReceiptNumber(): string
     {
         $year = now()->year;
-
-        $prefix = 'REC';
-
-        $base = $prefix . $year;
+        $base = 'REC' . $year;
 
         $lastReceipt = Payment::withTrashed()
             ->where(
@@ -455,9 +429,8 @@ class PaymentService
     /**
      * Supprimer un paiement.
      */
-    public static function delete(
-        Payment $payment
-    ): void {
+    public static function delete(Payment $payment): void
+    {
         DB::transaction(function () use ($payment) {
 
             $payment->loadMissing([
@@ -472,43 +445,23 @@ class PaymentService
                     'student',
                     'trainings',
                 ])
-                ->findOrFail(
-                    $payment->enrollment_id
-                );
+                ->findOrFail($payment->enrollment_id);
 
             /*
-             * Supprimer la transaction de caisse.
+             * Supprimer la transaction de caisse liée.
              */
             if ($payment->cashTransaction) {
                 $payment->cashTransaction->delete();
             }
 
             /*
-             * amount_paid représente toujours
-             * l'ensemble des paiements encaissés.
-             */
-            $newAmountPaid = max(
-                0,
-                (float) $enrollment->amount_paid
-                - (float) $payment->amount
-            );
-
-            $enrollment->amount_paid =
-                $newAmountPaid;
-
-            $enrollment->refreshBalance();
-
-            /*
-             * Noms des formations.
+             * Préparer les informations du journal.
              */
             $formationNames = $enrollment->trainings
                 ->pluck('title')
                 ->filter()
                 ->implode(' + ');
 
-            /*
-             * Journal.
-             */
             ActivityLogService::log(
                 module: 'payments',
                 event: 'deleted',
@@ -517,27 +470,32 @@ class PaymentService
                     'recu' => $payment->receipt_number,
                     'type_paiement' => $payment->payment_type,
                     'montant' => $payment->amount,
-                    'etudiant' => $enrollment
-                        ->student
-                        ->full_name,
+                    'etudiant' => $enrollment->student->full_name,
                     'formations' => $formationNames,
                     'utilisateur' => Auth::user()?->name,
                 ]
             );
 
             /*
-             * Suppression du paiement.
+             * Supprimer le paiement avant le recalcul.
+             *
+             * Le SoftDeletes conserve l'historique.
              */
             $payment->delete();
+
+            /*
+             * Recalculer les soldes à partir des paiements
+             * encore actifs.
+             */
+            $enrollment->refreshBalance();
         });
     }
 
     /**
      * Format monétaire.
      */
-    private static function formatAmount(
-        float $amount
-    ): string {
+    private static function formatAmount(float $amount): string
+    {
         return number_format(
             $amount,
             0,

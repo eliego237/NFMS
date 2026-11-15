@@ -12,13 +12,7 @@ use Illuminate\Support\Facades\DB;
 class EnrollmentService
 {
     /**
-     * Créer une inscription.
-     *
-     * 1 étudiant + 1 année académique = 1 inscription.
-     * Une inscription peut contenir plusieurs formations.
-     *
-     * Les frais d'inscription sont séparés des formations.
-     * La remise s'applique uniquement aux formations.
+     * Créer une inscription unique avec plusieurs formations.
      */
     public static function store(array $data): Enrollment
     {
@@ -28,57 +22,39 @@ class EnrollmentService
                 ->lockForUpdate()
                 ->findOrFail($data['student_id']);
 
-            $academicYear = $data['academic_year']
-                ?? Setting::getValue(
-                    'academic_year',
-                    date('Y') . '-' . (date('Y') + 1)
-                );
-
-            $existingEnrollment = Enrollment::query()
+            $existingEnrollment = Enrollment::withTrashed()
                 ->where('student_id', $student->id)
-                ->where('academic_year', $academicYear)
-                ->where(
-                    'status',
-                    '!=',
-                    Enrollment::STATUS_CANCELLED
-                )
                 ->first();
 
             if ($existingEnrollment) {
                 abort(
                     422,
                     sprintf(
-                        'Cet étudiant possède déjà une inscription pour l’année académique %s. Vous pouvez modifier cette inscription pour ajouter ou retirer des formations.',
-                        $academicYear
+                        'Cet étudiant possède déjà une inscription (%s). Ajoutez les nouvelles formations à cette inscription.',
+                        $existingEnrollment->enrollment_number
                     )
                 );
             }
 
-            $trainingIds = $data['training_ids']
-                ?? (
-                    isset($data['training_id'])
-                        ? [$data['training_id']]
-                        : []
+            $academicYear = $data['academic_year']
+                ?? Setting::getValue(
+                    'academic_year',
+                    date('Y') . '-' . (date('Y') + 1)
                 );
 
-            $trainingIds = collect($trainingIds)
-                ->filter(
-                    fn ($id) =>
-                        is_numeric($id) &&
-                        (int) $id > 0
-                )
-                ->map(
-                    fn ($id) =>
-                        (int) $id
-                )
+            $trainingIds = collect(
+                $data['training_ids']
+                    ?? (isset($data['training_id'])
+                        ? [$data['training_id']]
+                        : [])
+            )
+                ->map(fn ($id) => (int) $id)
+                ->filter(fn ($id) => $id > 0)
                 ->unique()
                 ->values();
 
             if ($trainingIds->isEmpty()) {
-                abort(
-                    422,
-                    'Veuillez sélectionner au moins une formation.'
-                );
+                abort(422, 'Veuillez sélectionner au moins une formation.');
             }
 
             $trainings = Training::query()
@@ -87,40 +63,27 @@ class EnrollmentService
                 ->lockForUpdate()
                 ->get();
 
-            if (
-                $trainings->count() !==
-                $trainingIds->count()
-            ) {
+            if ($trainings->count() !== $trainingIds->count()) {
                 abort(
                     422,
-                    'Une ou plusieurs formations sélectionnées sont introuvables ou inactives.'
+                    'Une ou plusieurs formations sont introuvables ou inactives.'
                 );
             }
 
             $registrationFee = max(
                 0,
-                (float) Setting::getValue(
-                    'registration_fee',
-                    16500
-                )
+                (float) Setting::getValue('registration_fee', 16500)
             );
 
             $trainingTotal = (float) $trainings->sum(
-                fn ($training) =>
-                    (float) $training->price
+                fn ($training) => (float) $training->price
             );
 
             $discount = max(
                 0,
-                (float) (
-                    $data['discount'] ?? 0
-                )
+                (float) ($data['discount'] ?? 0)
             );
 
-            /*
-             * La remise concerne uniquement
-             * les frais de formation.
-             */
             if ($discount > $trainingTotal) {
                 abort(
                     422,
@@ -128,30 +91,14 @@ class EnrollmentService
                 );
             }
 
-            $trainingNetTotal = max(
-                0,
-                $trainingTotal - $discount
-            );
+            $totalAmount = $registrationFee
+                + max(0, $trainingTotal - $discount);
 
-            /*
-             * Total global :
-             * frais d'inscription
-             * +
-             * formations après remise
-             */
-            $totalAmount =
-                $registrationFee +
-                $trainingNetTotal;
+            $prefix = Setting::getValue('enrollment_prefix', 'INS');
 
-            $prefix = Setting::getValue(
-                'enrollment_prefix',
-                'INS'
-            );
-
-            $nextNumber =
-                Enrollment::withTrashed()
-                    ->lockForUpdate()
-                    ->max('id') ?? 0;
+            $nextNumber = Enrollment::withTrashed()
+                ->lockForUpdate()
+                ->max('id') ?? 0;
 
             do {
                 $nextNumber++;
@@ -159,215 +106,251 @@ class EnrollmentService
                 $enrollmentNumber = sprintf(
                     '%s%s%06d',
                     $prefix,
-                    str_replace(
-                        '-',
-                        '',
-                        $academicYear
-                    ),
+                    str_replace('-', '', $academicYear),
                     $nextNumber
                 );
 
             } while (
                 Enrollment::withTrashed()
-                    ->where(
-                        'enrollment_number',
-                        $enrollmentNumber
-                    )
+                    ->where('enrollment_number', $enrollmentNumber)
                     ->exists()
             );
 
-            $enrolledAt =
-                $data['enrolled_at'] ?? now();
-
             $enrollment = Enrollment::create([
-                'student_id' =>
-                    $student->id,
-
-                'enrollment_number' =>
-                    $enrollmentNumber,
-
-                'registration_fee' =>
-                    $registrationFee,
-
-                'discount' =>
-                    $discount,
-
-                'total_amount' =>
-                    $totalAmount,
-
-                'amount_paid' =>
-                    0,
-
-                'balance' =>
-                    $totalAmount,
-
-                'status' =>
-                    Enrollment::STATUS_PENDING,
-
-                'enrolled_at' =>
-                    $enrolledAt,
-
-                'academic_year' =>
-                    $academicYear,
-
-                'created_by' =>
-                    Auth::id(),
-
-                'notes' =>
-                    $data['notes'] ?? null,
+                'student_id' => $student->id,
+                'enrollment_number' => $enrollmentNumber,
+                'registration_fee' => $registrationFee,
+                'discount' => $discount,
+                'total_amount' => $totalAmount,
+                'amount_paid' => 0,
+                'balance' => $totalAmount,
+                'status' => Enrollment::STATUS_PENDING,
+                'enrolled_at' => $data['enrolled_at'] ?? now(),
+                'academic_year' => $academicYear,
+                'created_by' => Auth::id(),
+                'notes' => $data['notes'] ?? null,
             ]);
 
             $pivotData = [];
 
             foreach ($trainings as $training) {
                 $pivotData[$training->id] = [
-                    'training_fee' =>
-                        (float) $training->price,
-
-                    'duration_months' =>
-                        (int) (
-                            $training->duration_months ?? 0
-                        ),
+                    'training_fee' => (float) $training->price,
+                    'duration_months' => (int) (
+                        $training->duration_months ?? 0
+                    ),
                 ];
             }
 
-            $enrollment
-                ->trainings()
-                ->attach($pivotData);
+            $enrollment->trainings()->attach($pivotData);
 
             ActivityLogService::log(
                 module: 'enrollments',
                 event: 'created',
                 subject: $enrollment,
                 properties: [
-                    'etudiant' =>
-                        $student->full_name,
-
-                    'annee_academique' =>
-                        $academicYear,
-
-                    'formations' =>
-                        $trainings
-                            ->pluck('title')
-                            ->implode(' + '),
-
-                    'formation_ids' =>
-                        $trainings
-                            ->pluck('id')
-                            ->values()
-                            ->all(),
-
-                    'frais_inscription' =>
-                        $registrationFee,
-
-                    'frais_formation' =>
-                        $trainingTotal,
-
-                    'remise' =>
-                        $discount,
-
-                    'formation_net' =>
-                        $trainingNetTotal,
-
-                    'montant_total' =>
-                        $totalAmount,
-
-                    'utilisateur' =>
-                        Auth::user()?->name,
+                    'etudiant' => $student->full_name,
+                    'annee_academique' => $academicYear,
+                    'formations' => $trainings->pluck('title')->implode(' + '),
+                    'formation_ids' => $trainingIds->all(),
+                    'frais_inscription' => $registrationFee,
+                    'frais_formation' => $trainingTotal,
+                    'remise' => $discount,
+                    'montant_total' => $totalAmount,
+                    'utilisateur' => Auth::user()?->name,
                 ]
             );
 
-            return $enrollment
-                ->fresh()
-                ->load([
-                    'student',
-                    'trainings',
-                    'payments',
-                ]);
+            return $enrollment->fresh()->load([
+                'student',
+                'trainings',
+                'payments',
+            ]);
         });
     }
 
-
     /**
-     * Modifier uniquement les observations d'une inscription.
+     * Modifier les observations et/ou ajouter des formations.
      *
-     * Les informations administratives, les formations,
-     * les montants financiers et les paiements restent inchangés.
+     * Les formations existantes ne sont jamais remplacées.
+     * Les paiements existants ne sont jamais supprimés.
      */
     public static function update(
         Enrollment $enrollment,
         array $data
     ): Enrollment {
-        return DB::transaction(function () use (
-            $enrollment,
-            $data
-        ) {
-            // Vérifier que le champ notes est présent.
-            if (!array_key_exists('notes', $data)) {
+        return DB::transaction(function () use ($enrollment, $data) {
+
+            if (
+                !array_key_exists('notes', $data)
+                && !array_key_exists('training_ids', $data)
+            ) {
                 abort(
                     422,
-                    'Veuillez fournir les observations à modifier.'
+                    'Aucune information à modifier.'
                 );
             }
 
-            // Verrouiller l'inscription pendant la modification.
             $enrollment = Enrollment::query()
                 ->lockForUpdate()
                 ->findOrFail($enrollment->id);
 
-            // Modifier uniquement les observations.
-            $enrollment->notes = $data['notes'];
+            $addedTrainings = collect();
+
+            /*
+             * Ajouter de nouvelles formations.
+             */
+            if (array_key_exists('training_ids', $data)) {
+
+                $trainingIds = collect($data['training_ids'])
+                    ->map(fn ($id) => (int) $id)
+                    ->unique()
+                    ->values();
+
+                if ($trainingIds->isEmpty()) {
+                    abort(
+                        422,
+                        'Veuillez sélectionner au moins une formation.'
+                    );
+                }
+
+                /*
+                 * Identifier les formations déjà présentes.
+                 */
+                $existingIds = $enrollment->trainings()
+                    ->whereIn('trainings.id', $trainingIds)
+                    ->pluck('trainings.id')
+                    ->map(fn ($id) => (int) $id);
+
+                if ($existingIds->isNotEmpty()) {
+                    abort(
+                        422,
+                        'Une ou plusieurs formations sélectionnées sont déjà associées à cette inscription.'
+                    );
+                }
+
+                /*
+                 * Récupérer uniquement les formations actives.
+                 */
+                $addedTrainings = Training::query()
+                    ->whereIn('id', $trainingIds)
+                    ->where('is_active', true)
+                    ->lockForUpdate()
+                    ->get();
+
+                if ($addedTrainings->count() !== $trainingIds->count()) {
+                    abort(
+                        422,
+                        'Une ou plusieurs formations sont introuvables ou inactives.'
+                    );
+                }
+
+                /*
+                 * Associer les nouvelles formations sans toucher
+                 * aux anciennes.
+                 */
+                $pivotData = [];
+
+                foreach ($addedTrainings as $training) {
+                    $pivotData[$training->id] = [
+                        'training_fee' => (float) $training->price,
+                        'duration_months' => (int) (
+                            $training->duration_months ?? 0
+                        ),
+                    ];
+                }
+
+                $enrollment->trainings()->attach($pivotData);
+
+                /*
+                 * Recalculer le total à partir des prix historiques
+                 * enregistrés dans la table pivot.
+                 */
+                $trainingTotal = (float) $enrollment->trainings()
+                    ->sum('enrollment_trainings.training_fee');
+
+                $discount = max(
+                    0,
+                    (float) $enrollment->discount
+                );
+
+                $trainingNetTotal = max(
+                    0,
+                    $trainingTotal - min($discount, $trainingTotal)
+                );
+
+                $enrollment->total_amount =
+                    (float) $enrollment->registration_fee
+                    + $trainingNetTotal;
+            }
+
+            /*
+             * Modifier les observations si elles sont fournies.
+             */
+            if (array_key_exists('notes', $data)) {
+                $enrollment->notes = $data['notes'];
+            }
+
             $enrollment->save();
 
-            // Journaliser la modification sans toucher aux finances.
+            /*
+             * Vider les anciennes relations chargées en mémoire
+             * pour recalculer les soldes avec les nouvelles données.
+             */
+            $enrollment->unsetRelation('trainings');
+            $enrollment->unsetRelation('payments');
+
+            $enrollment->refreshBalance();
+
+            /*
+             * Journalisation.
+             */
             ActivityLogService::log(
                 module: 'enrollments',
                 event: 'updated',
                 subject: $enrollment,
                 properties: [
-                    'champ_modifie' => 'notes',
+                    'formations_ajoutees' => $addedTrainings
+                        ->pluck('title')
+                        ->values()
+                        ->all(),
+
+                    'formation_ids_ajoutes' => $addedTrainings
+                        ->pluck('id')
+                        ->values()
+                        ->all(),
+
+                    'observations_modifiees' =>
+                        array_key_exists('notes', $data),
+
+                    'nouveau_total' => $enrollment->total_amount,
+                    'montant_paye' => $enrollment->amount_paid,
+                    'nouveau_solde' => $enrollment->balance,
                     'utilisateur' => Auth::user()?->name,
                 ]
             );
 
-            // Retourner l'inscription avec ses relations.
-            return $enrollment
-                ->fresh()
-                ->load([
-                    'student',
-                    'trainings.modules',
-                    'payments',
-                    'creator',
-                ]);
+            return $enrollment->fresh()->load([
+                'student',
+                'trainings.modules',
+                'payments',
+                'creator',
+            ]);
         });
     }
-
 
     /**
      * Supprimer une inscription.
      */
-    public static function delete(
-        Enrollment $enrollment
-    ): void {
-        DB::transaction(function () use (
-            $enrollment
-        ) {
+    public static function delete(Enrollment $enrollment): void
+    {
+        DB::transaction(function () use ($enrollment) {
 
             $enrollment = Enrollment::query()
                 ->lockForUpdate()
-                ->findOrFail(
-                    $enrollment->id
-                );
+                ->findOrFail($enrollment->id);
 
-            /*
-             * Une inscription ayant déjà reçu
-             * un paiement ne peut pas être supprimée.
-             */
-            if (
-                $enrollment
-                    ->payments()
-                    ->exists()
-            ) {
+            if ($enrollment->payments()->exists()) {
                 abort(
                     422,
                     'Cette inscription ne peut pas être supprimée car elle possède déjà des paiements.'
@@ -379,33 +362,18 @@ class EnrollmentService
                 'trainings',
             ]);
 
-            /*
-             * Journal d'activité.
-             */
             ActivityLogService::log(
                 module: 'enrollments',
                 event: 'deleted',
                 subject: $enrollment,
                 properties: [
-                    'etudiant' =>
-                        $enrollment
-                            ->student
-                            ?->full_name,
-
-                    'annee_academique' =>
-                        $enrollment->academic_year,
-
-                    'formations' =>
-                        $enrollment
-                            ->trainings
-                            ->pluck('title')
-                            ->implode(' + '),
-
-                    'montant_total' =>
-                        $enrollment->total_amount,
-
-                    'utilisateur' =>
-                        Auth::user()?->name,
+                    'etudiant' => $enrollment->student?->full_name,
+                    'annee_academique' => $enrollment->academic_year,
+                    'formations' => $enrollment->trainings
+                        ->pluck('title')
+                        ->implode(' + '),
+                    'montant_total' => $enrollment->total_amount,
+                    'utilisateur' => Auth::user()?->name,
                 ]
             );
 

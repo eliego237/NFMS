@@ -6,20 +6,11 @@ use Illuminate\Foundation\Http\FormRequest;
 
 class UpdateEnrollmentRequest extends FormRequest
 {
-    /**
-     * Détermine si l'utilisateur est autorisé.
-     */
     public function authorize(): bool
     {
         return true;
     }
 
-    /**
-     * Règles de validation.
-     *
-     * Seules les observations peuvent être modifiées
-     * après la création de l'inscription.
-     */
     public function rules(): array
     {
         return [
@@ -28,6 +19,20 @@ class UpdateEnrollmentRequest extends FormRequest
                 'nullable',
                 'string',
                 'max:5000',
+            ],
+
+            'training_ids' => [
+                'sometimes',
+                'required',
+                'array',
+                'min:1',
+            ],
+
+            'training_ids.*' => [
+                'required',
+                'integer',
+                'distinct',
+                'exists:trainings,id',
             ],
         ];
     }

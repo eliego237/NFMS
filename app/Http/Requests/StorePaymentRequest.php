@@ -2,28 +2,23 @@
 
 namespace App\Http\Requests;
 
+use App\Models\Payment;
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Rule;
 
 class StorePaymentRequest extends FormRequest
 {
-    /**
-     * Autorisation.
-     */
     public function authorize(): bool
     {
         return true;
     }
 
-    /**
-     * Règles de validation.
-     */
     public function rules(): array
     {
         return [
-
             /*
             |--------------------------------------------------------------------------
-            | Paiement classique
+            | Inscription classique
             |--------------------------------------------------------------------------
             */
 
@@ -36,7 +31,26 @@ class StorePaymentRequest extends FormRequest
 
             /*
             |--------------------------------------------------------------------------
-            | Montant total du paiement
+            | Type de paiement
+            |--------------------------------------------------------------------------
+            |
+            | Obligatoire pour un paiement classique.
+            | Ne jamais supposer automatiquement "training".
+            |
+            */
+
+            'payment_type' => [
+                'required_with:enrollment_id',
+                'nullable',
+                Rule::in([
+                    Payment::TYPE_REGISTRATION,
+                    Payment::TYPE_TRAINING,
+                ]),
+            ],
+
+            /*
+            |--------------------------------------------------------------------------
+            | Montant
             |--------------------------------------------------------------------------
             */
 
@@ -80,6 +94,7 @@ class StorePaymentRequest extends FormRequest
 
             'payment_method_id' => [
                 'required',
+                'integer',
                 'exists:payment_methods,id',
             ],
 
@@ -115,18 +130,20 @@ class StorePaymentRequest extends FormRequest
         ];
     }
 
-    /**
-     * Messages personnalisés.
-     */
     public function messages(): array
     {
         return [
-
             'enrollment_id.required_without' =>
                 'Veuillez sélectionner une inscription ou plusieurs inscriptions.',
 
             'enrollment_id.exists' =>
                 'Cette inscription est introuvable.',
+
+            'payment_type.required_with' =>
+                'Veuillez préciser le type de paiement.',
+
+            'payment_type.in' =>
+                'Le type de paiement doit être inscription ou formation.',
 
             'amount.required' =>
                 'Le montant est obligatoire.',
