@@ -22,13 +22,11 @@ class PdfService
             'allocations.enrollment.trainings',
         ]);
 
-        $logo = self::getLogo();
-
         $pdf = Pdf::loadView(
             'pdf.receipt',
             [
                 'payment' => $payment,
-                'logo' => $logo,
+                'logo' => self::getLogo(),
                 'qrcode' => null,
             ]
         );
@@ -42,29 +40,22 @@ class PdfService
         ]);
 
         return $pdf->stream(
-            sprintf(
-                'recu-%s.pdf',
-                $payment->receipt_number
-            )
+            sprintf('recu-%s.pdf', $payment->receipt_number)
         );
     }
 
     /**
-     * Retourner le logo de l'école en Base64.
+     * Retourner le chemin absolu du logo.
+     *
+     * DomPDF charge ici le fichier local directement, sans data URI.
      */
     private static function getLogo(): ?string
     {
-        $path = public_path(
-            'images/logo-small.png'
-        );
-
-        if (! file_exists($path)) {
+        $path = public_path('images/logo-test.jpg');
+        if (! is_file($path) || ! is_readable($path)) {
             return null;
         }
 
-        return 'data:image/png;base64,' .
-            base64_encode(
-                file_get_contents($path)
-            );
+        return $path;
     }
 }

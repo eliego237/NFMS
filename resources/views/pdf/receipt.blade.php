@@ -127,10 +127,12 @@ HEADER
 
 }
 
-.logo img{
-
-    width:70px;
-
+.logo img {
+    width: 100px;
+    height: auto;
+    max-height: none;
+    display: block;
+    margin: 0 auto;
 }
 
 .school{
@@ -517,7 +519,9 @@ PAYÉ
 <tr>
 
 <td class="logo">
-
+    @if(!empty($logo))
+        <img src="{{ $logo }}" alt="">
+    @endif
 </td>
 
 <td class="school">
